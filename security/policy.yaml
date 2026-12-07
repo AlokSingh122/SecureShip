@@ -5,9 +5,8 @@ version: 1
 trivy:
   # Findings at these severities block the pipeline.
   fail_on_severity: [CRITICAL, HIGH]
-  # Ignore vulnerabilities with no upstream fix yet (nothing actionable to do).
-  # They are still counted and shown in the report.
-  ignore_unfixed: true
+  # Unfixed vulnerabilities still block unless covered by an active exception.
+  ignore_unfixed: false
 
 gitleaks:
   # Any detected secret blocks the pipeline. There is no severity scale for secrets.

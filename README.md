@@ -67,12 +67,17 @@ and `-p 80:8000`.
 ## Security pipeline
 
 Pull requests run pytest, Gitleaks, Trivy filesystem and image scans, Checkov, and the
-Python policy gate. Deployment runs only after that job succeeds, on a push or manual
-dispatch to `main`. GitHub Actions assumes its IAM role using OIDC; no AWS access-key
-secrets are used. It pushes the already-scanned image under the commit SHA, resolves the
-immutable ECR digest, deploys that digest through SSM, waits for the SSM command and
-container health check, then verifies `/health` and the matching `/version` commit over
-HTTP.
+Python policy gate. The self-hosted EC2 runner is used only for trusted pushes to `main`;
+other events use GitHub-hosted runners. SonarCloud is skipped for fork pull requests,
+which do not receive `SONAR_TOKEN`. Checkov's soft-fail mode preserves its JSON report
+for the policy gate, which applies scoped exceptions and fails closed on parsing errors.
+
+Deployment runs only after that job succeeds, on a push or manual dispatch to `main`.
+GitHub Actions assumes its IAM role using OIDC; no AWS access-key secrets are used. It
+pushes the already-scanned image under the commit SHA, resolves the immutable ECR digest,
+health-checks a candidate container on loopback before replacing the current container,
+and restores the previous container if the replacement fails. It then verifies `/health`
+and the matching `/version` commit over HTTP.
 
 The EC2 role has repository-scoped ECR pull access, the AWS-managed
 `AmazonSSMManagedInstanceCore` policy, and CloudWatch stream-write access limited to the

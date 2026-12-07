@@ -1,4 +1,5 @@
 # Test and tooling dependencies. Not shipped in the container image.
-pytest==8.3.4
+pytest==9.2.0
+pytest-cov==7.1.0
 httpx2==2.16.2
 PyYAML==6.0.3

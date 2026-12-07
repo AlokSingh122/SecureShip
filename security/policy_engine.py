@@ -4,8 +4,8 @@ Turns raw scanner output (Trivy, Gitleaks, Checkov JSON) into a pass/fail decisi
 using security/policy.yaml.
 
 Design rules:
-  * Fail closed. A report that was requested but is missing or unparsable is an error (exit 2),
-    never a silent pass.
+  * Fail closed. A requested report that is missing, unparsable, or incomplete is an error
+    (exit 2), never a silent pass.
   * Never echo secrets. Gitleaks findings are reduced to rule id, file and line.
   * Exceptions are explicit, owned and time-boxed. Expired exceptions fail the gate.
 
@@ -178,9 +178,36 @@ def parse_checkov(data: Any) -> list[Finding]:
         results = report.get("results")
         if not isinstance(results, dict):
             raise PolicyError("checkov: results must be a mapping")
+        parsing_errors = results.get("parsing_errors")
+        if not isinstance(parsing_errors, list):
+            raise PolicyError("checkov: parsing_errors must be a list")
+        if parsing_errors:
+            raise PolicyError(
+                f"checkov: report contains {len(parsing_errors)} parsing error(s)"
+            )
         failed_checks = results.get("failed_checks")
         if not isinstance(failed_checks, list):
             raise PolicyError("checkov: failed_checks must be a list")
+        summary = report.get("summary")
+        if summary is not None:
+            if not isinstance(summary, dict):
+                raise PolicyError("checkov: summary must be a mapping")
+            reported_failed = summary.get("failed")
+            if reported_failed is not None and (
+                isinstance(reported_failed, bool)
+                or not isinstance(reported_failed, int)
+                or reported_failed != len(failed_checks)
+            ):
+                raise PolicyError("checkov: summary failed count does not match failed_checks")
+            reported_parsing_errors = summary.get("parsing_errors")
+            if reported_parsing_errors is not None and (
+                isinstance(reported_parsing_errors, bool)
+                or not isinstance(reported_parsing_errors, int)
+                or reported_parsing_errors != len(parsing_errors)
+            ):
+                raise PolicyError(
+                    "checkov: summary parsing_errors count does not match results"
+                )
         for check in failed_checks:
             if not isinstance(check, dict):
                 raise PolicyError("checkov: each failed check must be a mapping")

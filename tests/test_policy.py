@@ -10,7 +10,7 @@ TODAY = date(2026, 11, 17)
 
 POLICY = {
     "version": 1,
-    "trivy": {"fail_on_severity": ["CRITICAL", "HIGH"], "ignore_unfixed": True},
+    "trivy": {"fail_on_severity": ["CRITICAL", "HIGH"], "ignore_unfixed": False},
     "gitleaks": {"fail_on_any": True},
     "checkov": {"fail_on_any": True},
     "exceptions": [],
@@ -59,14 +59,39 @@ class TrivyPolicyTests(unittest.TestCase):
                 self.assertFalse(decision["passed"])
                 self.assertEqual(decision["violations"][0]["severity"], "UNKNOWN")
 
-    def test_unfixed_is_ignored_but_reported(self):
-        d = self.run_eval(vuln(sev="CRITICAL", fixed=None))
-        self.assertTrue(d["passed"])
-        self.assertEqual(d["counts"]["unfixed_ignored"], 1)
+    def test_unfixed_high_and_critical_block_by_default(self):
+        for severity in ("HIGH", "CRITICAL"):
+            with self.subTest(severity=severity):
+                decision = self.run_eval(vuln(sev=severity, fixed=None))
+                self.assertFalse(decision["passed"])
+                self.assertEqual(decision["counts"]["unfixed_ignored"], 0)
 
-    def test_unfixed_blocks_when_not_ignored(self):
-        strict = {**POLICY, "trivy": {"fail_on_severity": ["CRITICAL"], "ignore_unfixed": False}}
-        self.assertFalse(self.run_eval(vuln(sev="CRITICAL", fixed=None), policy=strict)["passed"])
+    def test_unfixed_can_be_ignored_when_configured(self):
+        ignore_unfixed = {**POLICY, "trivy": {**POLICY["trivy"], "ignore_unfixed": True}}
+        decision = self.run_eval(vuln(sev="CRITICAL", fixed=None), policy=ignore_unfixed)
+        self.assertTrue(decision["passed"])
+        self.assertEqual(decision["counts"]["unfixed_ignored"], 1)
+
+    def test_exception_can_waive_unfixed_trivy_finding(self):
+        policy = {
+            **POLICY,
+            "exceptions": [exception(
+                tool="trivy",
+                finding_id="CVE-2025-47273",
+                target="setuptools@70.3.0",
+            )],
+        }
+        finding = vuln(
+            vid="CVE-2025-47273",
+            sev="HIGH",
+            pkg="setuptools",
+            ver="70.3.0",
+            fixed=None,
+        )
+        decision = self.run_eval(finding, policy=policy)
+        self.assertTrue(decision["passed"])
+        self.assertEqual(decision["counts"]["waived"], 1)
+        self.assertEqual(decision["counts"]["unfixed_ignored"], 0)
 
     def test_clean_report_passes(self):
         findings = engine.parse_trivy({"Results": [{"Target": "x", "Vulnerabilities": None}]}, "trivy-fs")
@@ -103,7 +128,7 @@ class GitleaksTests(unittest.TestCase):
 
 class CheckovTests(unittest.TestCase):
     def report(self, *checks):
-        return {"results": {"failed_checks": list(checks)}}
+        return {"results": {"failed_checks": list(checks), "parsing_errors": []}}
 
     def check(self, cid="CKV_AWS_24", res="aws_security_group.bad"):
         return {"check_id": cid, "check_name": "n", "resource": res}
@@ -118,9 +143,26 @@ class CheckovTests(unittest.TestCase):
 
     def test_malformed_checkov_report_is_rejected(self):
         for data in ({}, {"results": []}, self.report(None),
-                     {"results": {"failed_checks": {}}}):
+                     {"results": {"failed_checks": {}}},
+                     {"results": {"failed_checks": []}}):
             with self.subTest(data=data), self.assertRaises(engine.PolicyError):
                 engine.parse_checkov(data)
+
+    def test_checkov_parsing_errors_fail_closed(self):
+        data = {
+            "results": {"failed_checks": [], "parsing_errors": ["invalid Terraform"]},
+            "summary": {"failed": 0, "parsing_errors": 1},
+        }
+        with self.assertRaisesRegex(engine.PolicyError, "parsing error"):
+            engine.parse_checkov(data)
+
+    def test_checkov_summary_must_match_failed_checks(self):
+        data = {
+            **self.report(self.check()),
+            "summary": {"failed": 0, "parsing_errors": 0},
+        }
+        with self.assertRaisesRegex(engine.PolicyError, "failed count"):
+            engine.parse_checkov(data)
 
     def test_active_exception_waives_matching_finding_only(self):
         policy = {**POLICY, "exceptions": [exception()]}
@@ -173,6 +215,7 @@ class PolicyLoadingTests(unittest.TestCase):
     def test_shipped_policy_is_valid(self):
         policy = engine.load_policy(Path(__file__).resolve().parents[1] / "security" / "policy.yaml")
         self.assertEqual(policy["version"], 1)
+        self.assertFalse(policy["trivy"]["ignore_unfixed"])
         self.assertIsInstance(policy["exceptions"], list)
 
 
@@ -193,6 +236,29 @@ class CliTests(unittest.TestCase):
         bad = self.tmp / "bad.json"
         bad.write_text("{not json")
         self.assertEqual(engine.main(["--policy", str(self.policy), "--trivy-fs", str(bad)]), 2)
+
+    def test_checkov_failed_report_returns_policy_failure(self):
+        report = self.tmp / "checkov.json"
+        report.write_text(json.dumps({
+            "results": {
+                "failed_checks": [{"check_id": "CKV_TEST_1", "resource": "aws_instance.app"}],
+                "parsing_errors": [],
+            },
+            "summary": {"failed": 1, "parsing_errors": 0},
+        }))
+        self.assertEqual(engine.main([
+            "--policy", str(self.policy), "--checkov", str(report),
+        ]), 1)
+
+    def test_checkov_parsing_error_returns_engine_error(self):
+        report = self.tmp / "checkov.json"
+        report.write_text(json.dumps({
+            "results": {"failed_checks": [], "parsing_errors": ["invalid Terraform"]},
+            "summary": {"failed": 0, "parsing_errors": 1},
+        }))
+        self.assertEqual(engine.main([
+            "--policy", str(self.policy), "--checkov", str(report),
+        ]), 2)
 
     def test_violation_returns_1_and_writes_decision(self):
         rep = self.tmp / "t.json"
