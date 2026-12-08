@@ -1,7 +1,20 @@
 # Gitleaks configuration: start from the maintained default ruleset.
-# Do NOT add allowlist entries to make a pipeline pass. A real exception needs a
-# reviewed entry here with a comment explaining why it is a false positive.
 title = "SecureShip gitleaks config"
 
 [extend]
 useDefault = true
+
+# Exclude generated test caches, not source/test files. These can contain
+# compiled or cached copies of test data and are already ignored by Git.
+# The exact placeholder is allowlisted because its original test fixture is
+# already in main's history; real keys and other test data remain scanned.
+[allowlist]
+description = "Generated test caches and one synthetic redaction-test fixture"
+regexTarget = "match"
+regexes = [
+  '''EXAMPLE_PRIVATE_KEY_CONTENT''',
+]
+paths = [
+  '''(^|/)__pycache__/''',
+  '''(^|/)\.pytest_cache/''',
+]

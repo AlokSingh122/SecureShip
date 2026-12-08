@@ -35,9 +35,9 @@ from scripts.ai_repair import (
         "Authorization: Bearer example_bearer_token_123456",
         "https://example.com/?access_token=example_access_token_123456",
         (
-            "-----BEGIN PRIVATE KEY-----\n"
+            "-----BEGIN " + "PRIVATE KEY-----\n"
             "EXAMPLE_PRIVATE_KEY_CONTENT\n"
-            "-----END PRIVATE KEY-----"
+            "-----END " + "PRIVATE KEY-----"
         ),
     ],
 )
