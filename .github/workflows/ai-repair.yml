@@ -14,19 +14,60 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  analyze:
-    name: Analyze eligible failure
+  prepare_base:
+    name: Freeze repair base
     if: >-
       github.event.workflow_run.conclusion == 'failure' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      base_sha: ${{ steps.base.outputs.sha }}
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify source ancestry and record base SHA
+        id: base
+        working-directory: target
+        env:
+          FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$FAILED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed source SHA is invalid."
+            exit 1
+          fi
+
+          base_sha="$(git rev-parse HEAD)"
+          git cat-file -e "${FAILED_SOURCE_SHA}^{commit}"
+          if ! git merge-base --is-ancestor "$FAILED_SOURCE_SHA" "$base_sha"; then
+            echo "::error::Failed source SHA is not an ancestor of the repair base."
+            exit 1
+          fi
+          echo "sha=$base_sha" >> "$GITHUB_OUTPUT"
+
+  generate_1:
+    name: Generate repair attempt 1
+    needs: prepare_base
+    if: needs.prepare_base.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: read
       contents: read
     outputs:
       repair_ready: ${{ steps.generate.outputs.repair_ready }}
+      failure_eligible: ${{ steps.generate.outputs.failure_eligible }}
     steps:
       - name: Checkout trusted repair tooling
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -35,10 +76,10 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - name: Checkout failed source revision
+      - name: Checkout frozen repair base
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
           path: target
           fetch-depth: 0
           persist-credentials: false
@@ -54,9 +95,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: gemini-3.5-flash-lite
+          GEMINI_REPAIR_TOKEN_BUDGET: "84576"
           GITHUB_REPOSITORY: ${{ github.repository }}
           FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
           FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "1"
         run: >-
           python trusted/scripts/ai_repair.py
           --repo target
@@ -67,7 +111,7 @@ jobs:
         if: steps.generate.outputs.repair_ready == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-1
           path: |
             repair-output/repair.patch
             repair-output/summary.txt
@@ -75,15 +119,18 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  validate:
-    name: Validate proposed patch
-    needs: analyze
-    if: needs.analyze.outputs.repair_ready == 'true'
+  validate_1:
+    name: Validate attempt 1
+    needs: [prepare_base, generate_1]
+    if: needs.generate_1.outputs.repair_ready == 'true'
     outputs:
-      base_sha: ${{ steps.base.outputs.sha }}
+      base_sha: ${{ needs.prepare_base.outputs.base_sha }}
       candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      passed: ${{ steps.result.outputs.passed }}
+      retryable: ${{ steps.result.outputs.retryable }}
+      failure_steps: ${{ steps.result.outputs.failure_steps }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
@@ -95,62 +142,43 @@ jobs:
           path: trusted
           persist-credentials: false
 
-      - name: Checkout current main
+      - name: Checkout frozen repair base
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
           path: target
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Record validated base SHA
-        id: base
-        working-directory: target
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Download attempt 1 patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-1
+          path: repair-artifact
 
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.14"
 
-      - name: Download proposed patch
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}
-          path: repair-artifact
-
       - name: Apply and validate patch scope
+        id: apply
         env:
           FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
           FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "1"
         run: >-
           python trusted/scripts/ai_repair.py
           --repo target
-          --apply-patch repair-artifact/repair.patch
-          --summary-file repair-artifact/summary.txt
-          --manifest-file repair-artifact/manifest.json
-
-      - name: Validate repair with Python tests
-        working-directory: target
-        env:
-          RUNNER_TEMP: ${{ runner.temp }}
-        run: |
-          python -m pip install -r requirements-dev.txt -r app/requirements.txt
-
-          python -m pytest \
-            --cov=app \
-            --cov=security \
-            --cov-report=xml:$RUNNER_TEMP/coverage.xml \
-            --cov-report=
-
-      - name: Verify final repair scope
-        run: python trusted/scripts/ai_repair.py --repo target --verify-diff
+          --apply-patch
 
       - name: Create deterministic candidate commit
         id: candidate
+        if: always() && steps.apply.outcome == 'success'
         working-directory: target
         env:
-          BASE_SHA: ${{ steps.base.outputs.sha }}
+          BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
           COMMIT_DATE: ${{ github.event.workflow_run.created_at }}
         run: >-
           python ../trusted/scripts/ai_repair.py
@@ -159,7 +187,21 @@ jobs:
           --base-sha "$BASE_SHA"
           --commit-date "$COMMIT_DATE"
 
-      - name: Validate Docker build
+      - name: Checkout candidate commit
+        id: candidate_checkout
+        if: always() && steps.candidate.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+
+      - name: Build repair Docker image
+        id: docker
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
         working-directory: target
         env:
           CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
@@ -169,10 +211,689 @@ jobs:
             -t secureship:ai-repair \
             --build-arg GIT_SHA="$CANDIDATE_SHA" .
 
-  create-pr:
+      - name: Install repair dependencies
+        id: install
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        run: python -m pip install -r requirements-dev.txt -r app/requirements.txt
+
+      - name: Run repair tests
+        id: tests
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success' && steps.install.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python -m pytest \
+            --cov=app \
+            --cov=security \
+            --cov-report=xml:$RUNNER_TEMP/coverage.xml \
+            --cov-report=
+
+      - name: Verify candidate integrity
+        id: integrity
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error::Validation modified the candidate worktree."
+            exit 1
+          fi
+
+      - name: Collect validation result
+        id: result
+        if: always()
+        env:
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          CANDIDATE_OUTCOME: ${{ steps.candidate.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.candidate_checkout.outcome }}
+          INTEGRITY_OUTCOME: ${{ steps.integrity.outcome }}
+          DOCKER_OUTCOME: ${{ steps.docker.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ "$APPLY_OUTCOME" != "success" ] || \
+             [ "$CANDIDATE_OUTCOME" != "success" ] || \
+             [ "$CHECKOUT_OUTCOME" != "success" ] || \
+             [ "$INTEGRITY_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "Candidate integrity or patch validation failed; retry stopped."
+            exit 0
+          fi
+
+          failures=()
+          if [ "$DOCKER_OUTCOME" = "failure" ]; then
+            failures+=("Build repair Docker image")
+          fi
+          if [ "$INSTALL_OUTCOME" = "failure" ]; then
+            failures+=("Install repair dependencies")
+          fi
+          if [ "$TEST_OUTCOME" = "failure" ]; then
+            failures+=("Run repair tests")
+          fi
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            failure_steps="$(IFS='|'; echo "${failures[*]}")"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=true" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=$failure_steps" >> "$GITHUB_OUTPUT"
+            echo "::warning::Candidate validation failed; a bounded retry may run."
+            echo "Validation failed in: ${failures[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$DOCKER_OUTCOME" != "success" ] || \
+             [ "$INSTALL_OUTCOME" != "success" ] || \
+             [ "$TEST_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "::error::A required validation step did not run."
+            exit 1
+          fi
+
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "retryable=false" >> "$GITHUB_OUTPUT"
+          echo "failure_steps=" >> "$GITHUB_OUTPUT"
+          echo "Candidate passed tests and Docker validation." >> "$GITHUB_STEP_SUMMARY"
+
+  generate_2:
+    name: Generate repair attempt 2
+    needs: [prepare_base, validate_1]
+    if: always() && needs.validate_1.outputs.retryable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      repair_ready: ${{ steps.generate.outputs.repair_ready }}
+    steps:
+      - name: Checkout trusted repair tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout frozen repair base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download attempt 1 context
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-1
+          path: previous-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Generate improved patch
+        id: generate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.5-flash-lite
+          GEMINI_REPAIR_TOKEN_BUDGET: "84576"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
+          FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "2"
+          REPAIR_WORKFLOW_RUN_ID: ${{ github.run_id }}
+          VALIDATION_FAILURE_STEPS: ${{ needs.validate_1.outputs.failure_steps }}
+        run: >-
+          python trusted/scripts/ai_repair.py
+          --repo target
+          --generate-patch
+          --output-dir repair-output
+
+      - name: Upload attempt 2 patch
+        if: steps.generate.outputs.repair_ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-2
+          path: |
+            repair-output/repair.patch
+            repair-output/summary.txt
+            repair-output/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  validate_2:
+    name: Validate attempt 2
+    needs: [prepare_base, generate_2]
+    if: needs.generate_2.outputs.repair_ready == 'true'
+    outputs:
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      passed: ${{ steps.result.outputs.passed }}
+      retryable: ${{ steps.result.outputs.retryable }}
+      failure_steps: ${{ steps.result.outputs.failure_steps }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout trusted repair tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout frozen repair base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download attempt 2 patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-2
+          path: repair-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Apply and validate patch scope
+        id: apply
+        env:
+          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
+          FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "2"
+        run: >-
+          python trusted/scripts/ai_repair.py
+          --repo target
+          --apply-patch
+
+      - name: Create deterministic candidate commit
+        id: candidate
+        if: always() && steps.apply.outcome == 'success'
+        working-directory: target
+        env:
+          BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          COMMIT_DATE: ${{ github.event.workflow_run.created_at }}
+        run: >-
+          python ../trusted/scripts/ai_repair.py
+          --repo .
+          --candidate-commit
+          --base-sha "$BASE_SHA"
+          --commit-date "$COMMIT_DATE"
+
+      - name: Checkout candidate commit
+        id: candidate_checkout
+        if: always() && steps.candidate.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+
+      - name: Build repair Docker image
+        id: docker
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          docker build \
+            -f docker/Dockerfile \
+            -t secureship:ai-repair \
+            --build-arg GIT_SHA="$CANDIDATE_SHA" .
+
+      - name: Install repair dependencies
+        id: install
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        run: python -m pip install -r requirements-dev.txt -r app/requirements.txt
+
+      - name: Run repair tests
+        id: tests
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success' && steps.install.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python -m pytest \
+            --cov=app \
+            --cov=security \
+            --cov-report=xml:$RUNNER_TEMP/coverage.xml \
+            --cov-report=
+
+      - name: Verify candidate integrity
+        id: integrity
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error::Validation modified the candidate worktree."
+            exit 1
+          fi
+
+      - name: Collect validation result
+        id: result
+        if: always()
+        env:
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          CANDIDATE_OUTCOME: ${{ steps.candidate.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.candidate_checkout.outcome }}
+          INTEGRITY_OUTCOME: ${{ steps.integrity.outcome }}
+          DOCKER_OUTCOME: ${{ steps.docker.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ "$APPLY_OUTCOME" != "success" ] || \
+             [ "$CANDIDATE_OUTCOME" != "success" ] || \
+             [ "$CHECKOUT_OUTCOME" != "success" ] || \
+             [ "$INTEGRITY_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "Candidate integrity or patch validation failed; retry stopped."
+            exit 0
+          fi
+
+          failures=()
+          if [ "$DOCKER_OUTCOME" = "failure" ]; then
+            failures+=("Build repair Docker image")
+          fi
+          if [ "$INSTALL_OUTCOME" = "failure" ]; then
+            failures+=("Install repair dependencies")
+          fi
+          if [ "$TEST_OUTCOME" = "failure" ]; then
+            failures+=("Run repair tests")
+          fi
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            failure_steps="$(IFS='|'; echo "${failures[*]}")"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=true" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=$failure_steps" >> "$GITHUB_OUTPUT"
+            echo "::warning::Candidate validation failed; a bounded retry may run."
+            echo "Validation failed in: ${failures[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$DOCKER_OUTCOME" != "success" ] || \
+             [ "$INSTALL_OUTCOME" != "success" ] || \
+             [ "$TEST_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "::error::A required validation step did not run."
+            exit 1
+          fi
+
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "retryable=false" >> "$GITHUB_OUTPUT"
+          echo "failure_steps=" >> "$GITHUB_OUTPUT"
+          echo "Candidate passed tests and Docker validation." >> "$GITHUB_STEP_SUMMARY"
+
+  generate_3:
+    name: Generate repair attempt 3
+    needs: [prepare_base, validate_2]
+    if: always() && needs.validate_2.outputs.retryable == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      repair_ready: ${{ steps.generate.outputs.repair_ready }}
+    steps:
+      - name: Checkout trusted repair tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout frozen repair base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download attempt 2 context
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-2
+          path: previous-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Generate final patch
+        id: generate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: gemini-3.5-flash-lite
+          GEMINI_REPAIR_TOKEN_BUDGET: "84576"
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
+          FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "3"
+          REPAIR_WORKFLOW_RUN_ID: ${{ github.run_id }}
+          VALIDATION_FAILURE_STEPS: ${{ needs.validate_2.outputs.failure_steps }}
+        run: >-
+          python trusted/scripts/ai_repair.py
+          --repo target
+          --generate-patch
+          --output-dir repair-output
+
+      - name: Upload attempt 3 patch
+        if: steps.generate.outputs.repair_ready == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-3
+          path: |
+            repair-output/repair.patch
+            repair-output/summary.txt
+            repair-output/manifest.json
+          if-no-files-found: error
+          retention-days: 1
+
+  validate_3:
+    name: Validate attempt 3
+    needs: [prepare_base, generate_3]
+    if: needs.generate_3.outputs.repair_ready == 'true'
+    outputs:
+      candidate_sha: ${{ steps.candidate.outputs.candidate_sha }}
+      passed: ${{ steps.result.outputs.passed }}
+      retryable: ${{ steps.result.outputs.retryable }}
+      failure_steps: ${{ steps.result.outputs.failure_steps }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout trusted repair tooling
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          persist-credentials: false
+
+      - name: Checkout frozen repair base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
+          path: target
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download attempt 3 patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-3
+          path: repair-artifact
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Apply and validate patch scope
+        id: apply
+        env:
+          FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
+          FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: "3"
+        run: >-
+          python trusted/scripts/ai_repair.py
+          --repo target
+          --apply-patch
+
+      - name: Create deterministic candidate commit
+        id: candidate
+        if: always() && steps.apply.outcome == 'success'
+        working-directory: target
+        env:
+          BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          COMMIT_DATE: ${{ github.event.workflow_run.created_at }}
+        run: >-
+          python ../trusted/scripts/ai_repair.py
+          --repo .
+          --candidate-commit
+          --base-sha "$BASE_SHA"
+          --commit-date "$COMMIT_DATE"
+
+      - name: Checkout candidate commit
+        id: candidate_checkout
+        if: always() && steps.candidate.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$CANDIDATE_SHA"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+
+      - name: Build repair Docker image
+        id: docker
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          docker build \
+            -f docker/Dockerfile \
+            -t secureship:ai-repair \
+            --build-arg GIT_SHA="$CANDIDATE_SHA" .
+
+      - name: Install repair dependencies
+        id: install
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        run: python -m pip install -r requirements-dev.txt -r app/requirements.txt
+
+      - name: Run repair tests
+        id: tests
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success' && steps.install.outcome == 'success'
+        continue-on-error: true
+        working-directory: target
+        env:
+          RUNNER_TEMP: ${{ runner.temp }}
+        run: |
+          python -m pytest \
+            --cov=app \
+            --cov=security \
+            --cov-report=xml:$RUNNER_TEMP/coverage.xml \
+            --cov-report=
+
+      - name: Verify candidate integrity
+        id: integrity
+        if: always() && steps.apply.outcome == 'success' && steps.candidate_checkout.outcome == 'success'
+        working-directory: target
+        env:
+          CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error::Validation modified the candidate worktree."
+            exit 1
+          fi
+
+      - name: Collect validation result
+        id: result
+        if: always()
+        env:
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+          CANDIDATE_OUTCOME: ${{ steps.candidate.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.candidate_checkout.outcome }}
+          INTEGRITY_OUTCOME: ${{ steps.integrity.outcome }}
+          DOCKER_OUTCOME: ${{ steps.docker.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          TEST_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          set -euo pipefail
+
+          if [ "$APPLY_OUTCOME" != "success" ] || \
+             [ "$CANDIDATE_OUTCOME" != "success" ] || \
+             [ "$CHECKOUT_OUTCOME" != "success" ] || \
+             [ "$INTEGRITY_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "Candidate integrity or patch validation failed; retry stopped."
+            exit 0
+          fi
+
+          failures=()
+          if [ "$DOCKER_OUTCOME" = "failure" ]; then
+            failures+=("Build repair Docker image")
+          fi
+          if [ "$INSTALL_OUTCOME" = "failure" ]; then
+            failures+=("Install repair dependencies")
+          fi
+          if [ "$TEST_OUTCOME" = "failure" ]; then
+            failures+=("Run repair tests")
+          fi
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            failure_steps="$(IFS='|'; echo "${failures[*]}")"
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=true" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=$failure_steps" >> "$GITHUB_OUTPUT"
+            echo "::warning::Candidate validation failed; a bounded retry may run."
+            echo "Validation failed in: ${failures[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if [ "$DOCKER_OUTCOME" != "success" ] || \
+             [ "$INSTALL_OUTCOME" != "success" ] || \
+             [ "$TEST_OUTCOME" != "success" ]; then
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "retryable=false" >> "$GITHUB_OUTPUT"
+            echo "failure_steps=" >> "$GITHUB_OUTPUT"
+            echo "::error::A required validation step did not run."
+            exit 1
+          fi
+
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+          echo "retryable=false" >> "$GITHUB_OUTPUT"
+          echo "failure_steps=" >> "$GITHUB_OUTPUT"
+          echo "Candidate passed tests and Docker validation." >> "$GITHUB_STEP_SUMMARY"
+
+  select_candidate:
+    name: Select validated candidate
+    needs: [validate_1, validate_2, validate_3]
+    if: >-
+      always() &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      passed: ${{ steps.pick.outputs.passed }}
+      attempt: ${{ steps.pick.outputs.attempt }}
+      candidate_sha: ${{ steps.pick.outputs.candidate_sha }}
+    steps:
+      - name: Select earliest passing candidate
+        id: pick
+        env:
+          PASSED_1: ${{ needs.validate_1.outputs.passed }}
+          SHA_1: ${{ needs.validate_1.outputs.candidate_sha }}
+          PASSED_2: ${{ needs.validate_2.outputs.passed }}
+          SHA_2: ${{ needs.validate_2.outputs.candidate_sha }}
+          PASSED_3: ${{ needs.validate_3.outputs.passed }}
+          SHA_3: ${{ needs.validate_3.outputs.candidate_sha }}
+        run: |
+          set -euo pipefail
+
+          if [ "$PASSED_1" = "true" ] && [[ "$SHA_1" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "attempt=1" >> "$GITHUB_OUTPUT"
+            echo "candidate_sha=$SHA_1" >> "$GITHUB_OUTPUT"
+          elif [ "$PASSED_2" = "true" ] && [[ "$SHA_2" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "attempt=2" >> "$GITHUB_OUTPUT"
+            echo "candidate_sha=$SHA_2" >> "$GITHUB_OUTPUT"
+          elif [ "$PASSED_3" = "true" ] && [[ "$SHA_3" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "attempt=3" >> "$GITHUB_OUTPUT"
+            echo "candidate_sha=$SHA_3" >> "$GITHUB_OUTPUT"
+          else
+            echo "passed=false" >> "$GITHUB_OUTPUT"
+            echo "attempt=0" >> "$GITHUB_OUTPUT"
+            echo "candidate_sha=" >> "$GITHUB_OUTPUT"
+          fi
+
+  no_repair:
+    name: Report unsuccessful repair
+    needs: [generate_1, select_candidate]
+    if: >-
+      always() &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      needs.generate_1.outputs.failure_eligible == 'true' &&
+      needs.select_candidate.outputs.passed != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Summarize unsuccessful repair
+        run: |
+          {
+            echo "## AI repair stopped without creating a pull request"
+            echo
+            echo "No candidate passed patch-integrity, Python-test, dependency, and Docker validation within the configured attempt and token limits."
+            echo "Review the attempt job summaries for the sanitized failure categories and Gemini usage."
+            echo "No changes were pushed to the default branch, merged, or deployed."
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+  create_pr:
     name: Create repair pull request
-    needs: validate
-    if: needs.validate.result == 'success'
+    needs: [prepare_base, select_candidate]
+    if: needs.select_candidate.outputs.passed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -190,7 +911,7 @@ jobs:
       - name: Checkout validated base revision
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.validate.outputs.base_sha }}
+          ref: ${{ needs.prepare_base.outputs.base_sha }}
           path: target
           fetch-depth: 0
           persist-credentials: false
@@ -200,40 +921,43 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Download proposed patch
+      - name: Download selected repair patch
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ai-repair-proposal-${{ github.run_id }}-${{ github.run_attempt }}-attempt-${{ needs.select_candidate.outputs.attempt }}
           path: repair-artifact
 
       - name: Revalidate patch and prepare PR summary
         env:
           FAILED_RUN_ID: ${{ github.event.workflow_run.id }}
           FAILED_SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          VALIDATED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
+          REPAIR_ATTEMPT: ${{ needs.select_candidate.outputs.attempt }}
           RUNNER_TEMP: ${{ runner.temp }}
         run: >-
           python trusted/scripts/ai_repair.py
           --repo target
-          --apply-patch repair-artifact/repair.patch
-          --summary-file repair-artifact/summary.txt
-          --manifest-file repair-artifact/manifest.json
-          --pr-body "$RUNNER_TEMP/ai-repair-summary.md"
+          --apply-patch
+          --pr-body
 
-      - name: Verify validated base revision
+      - name: Verify base is unchanged
         working-directory: target
         env:
-          EXPECTED_BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          EXPECTED_BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
         run: |
           set -euo pipefail
 
-          ACTUAL_BASE_SHA="$(git rev-parse HEAD)"
-
-          if [ "$ACTUAL_BASE_SHA" != "$EXPECTED_BASE_SHA" ]; then
-            echo "::error::Checked-out base does not match validated base."
+          checked_out_sha="$(git rev-parse HEAD)"
+          current_main_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
+          if [ "$checked_out_sha" != "$EXPECTED_BASE_SHA" ] || \
+             [ "$current_main_sha" != "$EXPECTED_BASE_SHA" ]; then
+            echo "::error::Default branch moved after candidate validation."
             exit 1
           fi
 
-      - name: Check for existing repair pull request
+      - name: Check for existing repair pull request and branch
         id: existing-pr
         env:
           GH_TOKEN: ${{ github.token }}
@@ -253,16 +977,26 @@ jobs:
           if [ -n "$existing_pr" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Repair pull request #$existing_pr already exists."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+
+          gh auth setup-git
+          if ! remote_branch="$(git ls-remote --heads origin "refs/heads/$BRANCH_NAME")"; then
+            echo "::error::Could not verify whether the repair branch already exists."
+            exit 1
+          fi
+          if [ -n "$remote_branch" ]; then
+            echo "::error::Repair branch already exists without an open pull request; refusing reuse."
+            exit 1
+          fi
+          echo "exists=false" >> "$GITHUB_OUTPUT"
 
       - name: Create deterministic candidate commit
         id: candidate
         if: steps.existing-pr.outputs.exists != 'true'
         working-directory: target
         env:
-          BASE_SHA: ${{ needs.validate.outputs.base_sha }}
+          BASE_SHA: ${{ needs.prepare_base.outputs.base_sha }}
           COMMIT_DATE: ${{ github.event.workflow_run.created_at }}
         run: |
           set -euo pipefail
@@ -280,7 +1014,7 @@ jobs:
       - name: Verify candidate matches validated build
         if: steps.existing-pr.outputs.exists != 'true'
         env:
-          EXPECTED_CANDIDATE_SHA: ${{ needs.validate.outputs.candidate_sha }}
+          EXPECTED_CANDIDATE_SHA: ${{ needs.select_candidate.outputs.candidate_sha }}
           ACTUAL_CANDIDATE_SHA: ${{ steps.candidate.outputs.candidate_sha }}
         run: |
           set -euo pipefail
