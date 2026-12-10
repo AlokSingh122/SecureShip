@@ -66,13 +66,28 @@ and `-p 80:8000`.
 
 ## Security pipeline
 
-Pull requests run pytest, Gitleaks, Trivy filesystem and image scans, Checkov, and the
-Python policy gate. The self-hosted EC2 runner is used only for trusted pushes to `main`;
-other events use GitHub-hosted runners. SonarCloud is skipped for fork pull requests,
-which do not receive `SONAR_TOKEN`. Checkov's soft-fail mode preserves its JSON report
-for the policy gate, which applies scoped exceptions and fails closed on parsing errors.
+SecureShip is a DevSecOps automation project. Pull requests, pushes, and manual runs
+perform the following validation and analysis stages:
 
-Deployment runs only after that job succeeds, on a push or manual dispatch to `main`.
+1. **Tests:** pytest runs the application and security-policy tests and generates
+   coverage for SonarCloud.
+2. **Secret scanning:** Gitleaks scans the repository.
+3. **Dependency scanning:** Trivy scans the application dependencies.
+4. **Container validation and scanning:** Docker builds the application image, then
+   Trivy scans that image.
+5. **Infrastructure scanning:** Checkov scans Terraform and emits a report for the
+   policy gate.
+6. **Security policy gate:** the policy engine evaluates Gitleaks, Trivy, and Checkov
+   reports, applies only the configured scoped exceptions, and fails closed on parsing
+   errors.
+7. **Code-quality analysis:** SonarCloud analyzes the Python source and coverage and
+   waits for the configured quality gate. It is skipped for fork pull requests, which
+   do not receive `SONAR_TOKEN`.
+
+The self-hosted EC2 runner is used only for trusted pushes to `main`; other events use
+GitHub-hosted runners. This completes the validation and analysis job. After it passes,
+the separate deployment job runs only for an eligible push or manual dispatch to `main`.
+
 GitHub Actions assumes its IAM role using OIDC; no AWS access-key secrets are used. It
 pushes the already-scanned image under the commit SHA, resolves the immutable ECR digest,
 health-checks a candidate container on loopback before replacing the current container,
@@ -92,30 +107,6 @@ The Trivy policy also contains a 30-day exception for a locationless
 `setuptools@70.3.0` image finding; the runtime has no setuptools distribution, and a
 filesystem scan of the flattened runtime reported no vulnerabilities. Reassess it before
 expiry rather than extending it automatically.
-
-## AI repair workflow
-
-The separate `ai-repair.yml` workflow responds only to failed `SecureShip CI/CD` push runs
-on the default branch and currently analyzes dependency-installation and Python-test
-failures. Scanner, policy, SonarCloud, Docker/Trivy, and deployment failures are not
-eligible triggers. Docker is still built when validating a repair candidate.
-
-The workflow freezes the default-branch base SHA and original failed run ID/source SHA,
-then permits at most three sequential Gemini attempts. Each attempt starts from a clean
-checkout of that same base, and later attempts receive bounded, sanitized diagnostics
-from the previous candidate's validation failure. The repair script, workflows, tests,
-security policies, and quality-gate configuration are outside the AI patch allowlist.
-Each generated patch must pass the script's provenance, manifest, hash, path, tracked
-file, allowed-file, and diff checks before application. Every candidate runs the Python
-test suite and Docker build. Only a passing candidate can be submitted as a GitHub App
-pull request; the workflow does not push to the default branch, merge, or deploy.
-
-Gemini requests are preflighted with `countTokens` and capped at 20,000 prompt tokens
-and 8,192 output tokens per attempt, with an 84,576-token cumulative repair budget.
-Actual prompt, candidate, and total usage are recorded from Gemini `usageMetadata` when
-provided. If usage metadata is unavailable after an attempt fails validation, retries
-stop because the remaining budget cannot be measured reliably. API keys, raw prompts,
-source context, and unredacted diagnostics are not written to the repair report.
 
 ## Local checks
 
