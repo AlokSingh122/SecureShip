@@ -93,6 +93,30 @@ The Trivy policy also contains a 30-day exception for a locationless
 filesystem scan of the flattened runtime reported no vulnerabilities. Reassess it before
 expiry rather than extending it automatically.
 
+## AI repair workflow
+
+The separate `ai-repair.yml` workflow responds only to failed `SecureShip CI/CD` push runs
+on the default branch and currently analyzes dependency-installation and Python-test
+failures. Scanner, policy, SonarCloud, Docker/Trivy, and deployment failures are not
+eligible triggers. Docker is still built when validating a repair candidate.
+
+The workflow freezes the default-branch base SHA and original failed run ID/source SHA,
+then permits at most three sequential Gemini attempts. Each attempt starts from a clean
+checkout of that same base, and later attempts receive bounded, sanitized diagnostics
+from the previous candidate's validation failure. The repair script, workflows, tests,
+security policies, and quality-gate configuration are outside the AI patch allowlist.
+Each generated patch must pass the script's provenance, manifest, hash, path, tracked
+file, allowed-file, and diff checks before application. Every candidate runs the Python
+test suite and Docker build. Only a passing candidate can be submitted as a GitHub App
+pull request; the workflow does not push to the default branch, merge, or deploy.
+
+Gemini requests are preflighted with `countTokens` and capped at 20,000 prompt tokens
+and 8,192 output tokens per attempt, with an 84,576-token cumulative repair budget.
+Actual prompt, candidate, and total usage are recorded from Gemini `usageMetadata` when
+provided. If usage metadata is unavailable after an attempt fails validation, retries
+stop because the remaining budget cannot be measured reliably. API keys, raw prompts,
+source context, and unredacted diagnostics are not written to the repair report.
+
 ## Local checks
 
 Requirements: Python 3.11+, Terraform 1.10+, and Docker.
